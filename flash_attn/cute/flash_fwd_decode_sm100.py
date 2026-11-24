@@ -358,6 +358,8 @@ class _SwapABCore:
         # and a V^T tile (128 dims x 64 tokens) have the same size and can share one SMEM ring.
         tile_m = 128
         # tcgen05 takes an MN-major 8-bit B operand (P^T in the PV MMA) only with N % 16 == 0.
+        # TODO: a K-major P^T store would keep N = 8 for 8-head FP8 tiles; the P store view needs
+        # rework.
         tile_hq_mma = max(2 * MMA_N_MIN if self.dtype.width == 8 else MMA_N_MIN, tile_hq)
         tile_k = 64
         assert tile_hq_mma % tile_hq == 0
