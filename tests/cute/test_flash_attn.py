@@ -3940,7 +3940,9 @@ def test_flash_attn_fp8_broadcast_descales(pattern):
         flash_attn_varlen_func(q, k, v, **kwargs_bcast)
         torch.cuda.synchronize()
     kernels = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
-    assert kernels and not [name for name in kernels if "copy" in name.lower()], kernels
+    # ATen copy kernels only: CuTe kernel names contain "CopyAtom".
+    copies = [name for name in kernels if "at::native" in name and "copy" in name.lower()]
+    assert kernels and not copies, copies
 
 
 @pytest.mark.parametrize("page_size", [16, 64, 256])
