@@ -1405,6 +1405,9 @@ class _SwapABCore:
                 # Causal token j sees keys up to seqlen_k - seqlen_q + j: only the last
                 # seqlen_q - 1 keys hide from some tokens, so a CTA-uniform branch skips the
                 # other blocks. It runs after score_mod, which could lift a masked score.
+                # TODO: token mode is 4.9% slower than decode at the same 32 columns (26-row fp8
+                # verify call, GB300): ~2.4% this branch (~180 B more spills), ~2.4% not found
+                # (not the per-column O stores).
                 if cutlass.const_expr(self.causal_tokens):
                     if valid_rows < tile_n + seqlen_q - 1:
                         for sm in cutlass.range_constexpr(num_s_subtiles):
