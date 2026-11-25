@@ -832,7 +832,7 @@ def fp8_baseline(q, k, v, table, used, keep, dtype):
     return out.nan_to_num(0.0)
 
 
-def assert_verify_close(out, lse, std_out, std_lse, ref, tokens, padding=(), atol=2e-3):
+def assert_verify_close(out, lse, std_out, std_lse, ref, tokens, padding, atol=2e-3):
     """SwapAB O/LSE of every row's tokens vs the oracle, and vs the standard kernel where a token
     sees keys; the padding rows past cu_seqlens_q[-1] keep the caller's 7.0."""
     assert_decode_close(out[tokens, None], lse[:, tokens].T[:, :, None], ref)
@@ -926,7 +926,7 @@ def test_verify_rows_layouts(layout, monkeypatch):
         out, std_out = out.flatten(0, 1), std_out.flatten(0, 1)
         lse, std_lse = lse.transpose(0, 1).flatten(1, 2), std_lse.transpose(0, 1).flatten(1, 2)
     ref, tokens = verify_reference(q_flat, k, v, table, used, cu, deq, causal=causal)
-    assert_verify_close(out, lse, std_out, std_lse, ref, tokens)
+    assert_verify_close(out, lse, std_out, std_lse, ref, tokens, padding=[])
 
 
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
