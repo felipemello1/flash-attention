@@ -62,8 +62,8 @@ class FwdConfig:
     sm100_fwd_smem_bytes); other architectures carry False and 0.
     use_swapab selects the SM100/SM103 SwapAB decode kernel (flash_fwd_decode_sm100.py), where
     tile_m is the query heads x query tokens per CTA and only num_splits is tunable; see
-    SwapABPolicy.config. The
-    SwapAB kernel sizes its own SMEM stages, so its configs carry the neutral layout.
+    SwapABPolicy.config. The SwapAB kernel sizes its own SMEM stages, so its configs carry the
+    neutral layout.
     use_dynamic_varlen runs SM100 varlen on DynamicPersistentVarlenScheduler with a semaphore the
     interface allocates. validate_fwd_config rejects this flag with caller scheduler metadata.
     A caller-provided tile_count_semaphore selects the same scheduler through
