@@ -366,7 +366,9 @@ class _SwapABCore:
         # tcgen05 takes an MN-major 8-bit B operand (P^T in the PV MMA) only with N % 16 == 0.
         # TODO: a K-major P^T store would keep N = 8 for 8-head FP8 tiles; the P store view needs
         # rework.
-        tile_hq_mma = max(2 * MMA_N_MIN if self.dtype.width == 8 else MMA_N_MIN, tile_hq)
+        # probe: fp8 tiles of <= 8 heads store P^T K-major, which keeps N = 8
+        self.p_k_major = self.dtype.width == 8 and tile_hq <= MMA_N_MIN
+        tile_hq_mma = max(MMA_N_MIN, tile_hq)
         tile_k = 64
         assert tile_hq_mma % tile_hq == 0
         num_s_subtiles = cute.ceil_div(tile_n, tile_m)
@@ -398,7 +400,7 @@ class _SwapABCore:
 
         # The PV reduction runs over tokens, which is not the contiguous dim of V nor of P -> MN-major.
         pv_a_major = OperandMajorMode.MN
-        pv_b_major = OperandMajorMode.MN
+        pv_b_major = OperandMajorMode.K if self.p_k_major else OperandMajorMode.MN
         tiled_mma_pv = sm100_utils.make_trivial_tiled_mma(
             self.dtype,
             pv_a_major,
@@ -1399,7 +1401,13 @@ class _SwapABCore:
 
                 probs_r.store(probs.to(self.dtype))
                 sP_view = cute.composition(sP[None, None, None, p_state.index], sP_view_layout)
-                cute.autovec_copy(tSrP, thr_r2s_P.partition_D(sP_view))
+                if cutlass.const_expr(self.p_k_major):
+                    # probe: one byte per (head, token); a head's tokens are contiguous
+                    for sm in cutlass.range_constexpr(num_s_subtiles):
+                        for gi in cutlass.range_constexpr(tile_hq):
+                            sP_view[thr_in_wg, gi, sm] = probs_r[gi, sm]
+                else:
+                    cute.autovec_copy(tSrP, thr_r2s_P.partition_D(sP_view))
                 cute.arch.fence_view_async_shared()
                 pipeline_p.producer_commit(p_state)
                 p_state.advance()
