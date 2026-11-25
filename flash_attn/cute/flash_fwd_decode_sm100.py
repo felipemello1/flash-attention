@@ -385,10 +385,10 @@ class _SwapABCore:
         # accumulator layout. The K-step is 64 for both GEMMs so that a K tile (128 tokens x 64 dims)
         # and a V^T tile (128 dims x 64 tokens) have the same size and can share one SMEM ring.
         tile_m = 128
-        # tcgen05 takes an MN-major 8-bit B operand (P^T in the PV MMA) only with N % 16 == 0.
-        # TODO: a K-major P^T store would keep N = 8 for 8-head FP8 tiles; the P store view needs
-        # rework.
-        tile_cols_mma = max(2 * MMA_N_MIN if self.dtype.width == 8 else MMA_N_MIN, tile_cols)
+        # tcgen05 takes an MN-major 8-bit B operand (P^T in the PV MMA) only with N % 16 == 0, so
+        # FP8 tiles of up to 8 columns store P^T K-major (each column's tokens contiguous), N = 8.
+        self.p_k_major = self.dtype.width == 8 and tile_cols <= MMA_N_MIN
+        tile_cols_mma = max(MMA_N_MIN, tile_cols)
         tile_k = 64
         assert tile_cols_mma % tile_cols == 0
         num_s_subtiles = cute.ceil_div(tile_n, tile_m)
@@ -418,9 +418,10 @@ class _SwapABCore:
             self.mma_tiler[:2],
         )
 
-        # The PV reduction runs over tokens, which is not the contiguous dim of V nor of P -> MN-major.
+        # The PV reduction runs over tokens, which is not the contiguous dim of V nor of P -> MN-major
+        # (K-major P^T for small FP8 tiles, above).
         pv_a_major = OperandMajorMode.MN
-        pv_b_major = OperandMajorMode.MN
+        pv_b_major = OperandMajorMode.K if self.p_k_major else OperandMajorMode.MN
         tiled_mma_pv = sm100_utils.make_trivial_tiled_mma(
             self.dtype,
             pv_a_major,
@@ -1471,7 +1472,17 @@ class _SwapABCore:
 
                 probs_r.store(probs.to(self.dtype))
                 sP_view = cute.composition(sP[None, None, None, p_state.index], sP_view_layout)
-                cute.autovec_copy(tSrP, thr_r2s_P.partition_D(sP_view))
+                if cutlass.const_expr(self.p_k_major):
+                    # K-major P^T puts this thread's columns in different SMEM rows: one byte per
+                    # column, and zeros in the padding columns.
+                    for sm in cutlass.range_constexpr(num_s_subtiles):
+                        for gi in cutlass.range_constexpr(tile_cols_mma):
+                            if cutlass.const_expr(gi < tile_cols):
+                                sP_view[thr_in_wg, gi, sm] = probs_r[gi, sm]
+                            else:
+                                sP_view[thr_in_wg, gi, sm] = self.dtype(0)
+                else:
+                    cute.autovec_copy(tSrP, thr_r2s_P.partition_D(sP_view))
                 cute.arch.fence_view_async_shared()
                 pipeline_p.producer_commit(p_state)
                 p_state.advance()
