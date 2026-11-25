@@ -745,9 +745,10 @@ def verify_inputs(qpk, n, head_dim, dtype, *, pages_per_row=9, heads_kv=2, seed=
     torch.manual_seed(seed)
     rows = verify_rows(n)
     page_size, batch = 128, len(rows)
-    q_lens = torch.tensor([q_len for q_len, _ in rows])
-    cu = torch.cat([torch.zeros(1, dtype=torch.long), q_lens.cumsum(0)]).to("cuda", torch.int32)
-    total_q = int(q_lens.sum())
+    # Host lists: fake-tensor mode (pass 1 of two-pass testing) can't read tensor values.
+    q_lens = [q_len for q_len, _ in rows]
+    total_q = sum(q_lens)
+    cu = torch.tensor([sum(q_lens[:i]) for i in range(batch + 1)], device="cuda", dtype=torch.int32)
     q = torch.randn(total_q + 4, qpk * heads_kv, head_dim, device="cuda")
     num_pages = batch * pages_per_row
     k = torch.randn(num_pages + 1, page_size, heads_kv, head_dim, device="cuda")
@@ -761,7 +762,9 @@ def verify_inputs(qpk, n, head_dim, dtype, *, pages_per_row=9, heads_kv=2, seed=
     scales, deq = None, lambda x, which: x.float()
     if dtype.itemsize == 1:
         descales = [torch.rand(batch, heads_kv, device="cuda") + 0.5 for _ in range(3)]
-        token_row = torch.repeat_interleave(torch.arange(batch, device="cuda"), q_lens.cuda())
+        token_row = torch.tensor(
+            [row for row, q_len in enumerate(q_lens) for _ in range(q_len)], device="cuda"
+        )
         q_scale = torch.ones(total_q + 4, heads_kv, device="cuda")
         q_scale[:total_q] = descales[0][token_row]
         q_scale = q_scale.repeat_interleave(qpk, dim=1)[..., None]
