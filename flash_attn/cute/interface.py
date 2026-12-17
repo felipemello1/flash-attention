@@ -667,6 +667,7 @@ def _flash_attn_fwd(
     seqlen_k_per_split: Optional[int] = None,
     disable_scheduler_metadata: bool = False,
     gather_bwd_recompute_p: bool = False,
+    out_dtype: Optional[torch.dtype] = None,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
 ) -> Tuple[
@@ -852,7 +853,32 @@ def _flash_attn_fwd(
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     if is_fp8 and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
-    out_torch_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
+    default_out_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
+    if out_dtype is None:
+        out_torch_dtype = default_out_dtype
+    elif out_dtype == default_out_dtype:
+        out_torch_dtype = out_dtype
+    elif out_dtype == torch.float32:
+        head_dim_v_padded = ((head_dim_v + 15) // 16) * 16
+        if (
+            arch // 10 not in (10, 11)
+            or is_fp8
+            or qk_blockscaled
+            or qv is not None
+            or head_dim == 512
+            or (head_dim_v_padded >= 192 and head_dim_v != 256)
+        ):
+            raise ValueError(
+                f"out_dtype=torch.float32 requires SM100/SM110 standard fp16/bf16 attention "
+                f"with padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256 "
+                f"(got arch={arch}, dtype={q_dtype}, qk_blockscaled={qk_blockscaled}, "
+                f"has_qv={qv is not None}, head_dim={head_dim}, head_dim_v={head_dim_v})"
+            )
+        out_torch_dtype = torch.float32
+    else:
+        raise ValueError(
+            f"Unsupported out_dtype {out_dtype}; expected None, {default_out_dtype}, or torch.float32"
+        )
     device = v.device
     q_batch_seqlen_shape = (batch_size, seqlen_q) if cu_seqlens_q is None else (total_q,)
 
@@ -949,6 +975,7 @@ def _flash_attn_fwd(
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
         config=config, pack_gqa=pack_gqa, arch=arch, num_sms=num_sms, dtype=q_dtype,
+        out_is_fp32=out_torch_dtype == torch.float32,
         head_dim=head_dim, head_dim_v=head_dim_v, num_heads=num_head, num_heads_kv=num_head_kv,
         batch_size=batch_size, total_q=total_q, total_k=total_k, seqlen_q=seqlen_q,
         max_seqlen_q=host_max_seqlen_q, max_seqlen_k=host_max_seqlen_k,
@@ -1301,6 +1328,7 @@ def _flash_attn_fwd(
         # can differ).
         fwd_codegen_config(config),
         dtype,
+        torch2cute_dtype_map[out_torch_dtype] if not is_split_kv else None,
         head_dim,
         head_dim_v,
         qhead_per_kvhead,  # the real count; MLA head padding follows from the key
@@ -1603,6 +1631,9 @@ def _flash_attn_fwd(
                     if qk_blockscaled
                     else {}
                 )
+                standard_kernel_kwargs = (
+                    {} if use_swapab else {"out_is_fp32": out_torch_dtype == torch.float32}
+                )
                 if use_swapab:
                     from flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
                     fwd_cls = FlashAttentionForwardSm100SwapAB
@@ -1614,6 +1645,7 @@ def _flash_attn_fwd(
                     is_causal=causal,
                     is_local=local,
                     score_mod=score_mod,
+                    **standard_kernel_kwargs,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
                     paged_kv_non_tma=not use_swapab and page_size not in [None, config.tile_n],
@@ -3712,6 +3744,7 @@ class FlashAttnFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | BlockScales | None = None,
+        out_dtype: Optional[torch.dtype] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -3743,6 +3776,7 @@ class FlashAttnFunc(torch.autograd.Function):
             return_lse=return_lse,
             gather_kv_indices=gather_kv_indices,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
+            out_dtype=out_dtype,
             config=config,
             scales=scales,
         )
@@ -3799,16 +3833,18 @@ class FlashAttnFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 16)
+                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 17)
             else:
-                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 16)
+                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 17)
         else:
+            out_bwd = out.to(q.dtype) if out.dtype != q.dtype else out
+            dout_bwd = dout.to(q.dtype) if dout.dtype != q.dtype else dout
             bwd_result = _flash_attn_bwd(
                 q,
                 k,
                 v,
-                out,
-                dout,
+                out_bwd,
+                dout_bwd,
                 lse,
                 ctx.softmax_scale,
                 ctx.causal,
@@ -3830,7 +3866,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 16)
+            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 17)
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -3872,6 +3908,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | None = None,
+        out_dtype: Optional[torch.dtype] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -3914,6 +3951,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             seqlen_k_per_split=seqlen_k_per_split,
             disable_scheduler_metadata=disable_scheduler_metadata,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
+            out_dtype=out_dtype,
             config=config,
             scales=scales,
         )
@@ -3995,16 +4033,18 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 18)
+                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 19)
             else:
-                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 18)
+                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 19)
         else:
+            out_bwd = out.to(q.dtype) if out.dtype != q.dtype else out
+            dout_bwd = dout.to(q.dtype) if dout.dtype != q.dtype else dout
             bwd_result = _flash_attn_bwd(
                 q,
                 k,
                 v,
-                out,
-                dout,
+                out_bwd,
+                dout_bwd,
                 lse,
                 ctx.softmax_scale,
                 ctx.causal,
@@ -4031,7 +4071,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 18)
+            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 19)
 
 
 def _validate_gather_bwd_kwargs(
@@ -4097,6 +4137,7 @@ def flash_attn_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | BlockScales | None = None,
+    out_dtype: Optional[torch.dtype] = None,
 ):
     """Compute attention.
 
@@ -4130,6 +4171,12 @@ def flash_attn_func(
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
         attention.
+
+    out_dtype: None (default) returns the input dtype (BF16 for FP8 and MXFP8 inputs).
+        torch.float32 returns the fp32 accumulator unrounded: SM100/SM110 standard fp16/bf16
+        attention only, padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256, no qv.
+        The backward still runs in the input dtype. Single-query calls use the standard kernel
+        instead of SwapAB.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
@@ -4174,6 +4221,7 @@ def flash_attn_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out_dtype,
     )
 
 
@@ -4213,6 +4261,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | None = None,
+    out_dtype: Optional[torch.dtype] = None,
 ):
     """
     Tensor arguments:
@@ -4307,6 +4356,11 @@ def flash_attn_varlen_func(
     scales: dequantization scales of low-precision Q/K/V; TensorwiseScales for FP8, which is
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
+
+    out_dtype: None (default) returns the input dtype (BF16 for FP8 inputs). torch.float32
+        returns the fp32 accumulator unrounded: SM100/SM110 standard fp16/bf16 attention only,
+        padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256, no qv. The backward
+        still runs in the input dtype. Single-query calls use the standard kernel instead of SwapAB.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(
@@ -4351,6 +4405,7 @@ def flash_attn_varlen_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out_dtype,
     )
 
 
