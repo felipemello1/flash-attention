@@ -174,6 +174,8 @@ class FwdHeuristicInputs(NamedTuple):
     mxfp8_path: str | None = None
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
+    # Explicit output dtype string (e.g. "torch.float32"); None uses the input-derived default.
+    out_dtype: str | None = None
 
     @property
     def device_capacity(self) -> int:
@@ -970,9 +972,10 @@ def can_use_tma_o(
     num_splits: int,
 ) -> bool:
     """Whether the SM100 output layout supports TMA."""
+    o_is_fp32 = num_splits > 1 or inputs.out_dtype == "torch.float32"
     return (
-        # hd256 SplitKV uses a chunked half-width epilogue without TMA.
-        not (num_splits > 1 and inputs.head_dim_v == 256)
+        # hd256 fp32 output uses a chunked half-width epilogue without TMA.
+        not (o_is_fp32 and inputs.head_dim_v == 256)
         and not (inputs.pack_gqa and (tile_m % inputs.qhead_per_kvhead != 0 or num_splits > 1))
         and not inputs.is_varlen_q
     )
@@ -1296,10 +1299,11 @@ def sm100_fwd_buffer_bytes(
     bf16_v = inputs.mxfp8_path == "qk" or (sm100_native_pv(inputs) and inputs.causal)
     v_element_bytes = 2 if bf16_v else element_bytes
     is_split_kv = num_splits > 1
-    # SplitKV stores fp32 partials; FP8 inputs produce bf16 output.
-    o_bytes = 4 if is_split_kv else 2
-    # hd256 SplitKV stages fp32 O in half-width chunks.
-    epi_head_dim_v = 128 if is_split_kv and inputs.head_dim_v == 256 else inputs.head_dim_v_padded
+    o_is_fp32 = is_split_kv or inputs.out_dtype == "torch.float32"
+    # SplitKV and explicit fp32 output store fp32; FP8 inputs produce bf16 output.
+    o_bytes = 4 if o_is_fp32 else 2
+    # hd256 fp32 output stages sO in half-width chunks.
+    epi_head_dim_v = 128 if o_is_fp32 and inputs.head_dim_v == 256 else inputs.head_dim_v_padded
     rows = q_stage * tile_m
     q = rows * inputs.head_dim_padded * element_bytes
     o = rows * epi_head_dim_v * o_bytes
@@ -1381,13 +1385,14 @@ def select_sm100_smem_layout(
     head_dim_padded, head_dim_v_padded = inputs.head_dim_padded, inputs.head_dim_v_padded
     # FlashAttentionForwardSm100.is_persistent: static, CLC, or varlen-semaphore dynamic.
     is_persistent = is_static_persistent or use_clc_scheduler or inputs.has_varlen_q_semaphore
+    o_is_fp32 = num_splits > 1 or inputs.out_dtype == "torch.float32"
     if overlap_sO_sQ is None:
         overlap_sO_sQ = (
             (head_dim_padded == 192 and head_dim_v_padded >= 64)
             # Persistent hd256 2CTA separates Q/O to overlap the next Q load with O stores.
             # 1CTA aliases Q/O to preserve KV pipeline depth.
             or (head_dim_padded == 256 and not (is_persistent and use_2cta_instrs))
-            or (head_dim_v_padded >= 128 and num_splits > 1)
+            or (head_dim_v_padded >= 128 and o_is_fp32)
         )
     q, o, k, v = sm100_fwd_buffer_bytes(
         inputs,
@@ -1588,6 +1593,7 @@ class SwapABPolicy:
             and not (inputs.has_max_seqlen_q_hint and inputs.max_seqlen_q == 1),
             "single query token per sequence": is_dense_q and inputs.total_q != inputs.batch_size,
             "dtype": inputs.dtype not in ("torch.float16", "torch.bfloat16"),
+            "fp32 output": inputs.out_dtype == "torch.float32",
             "MXFP8 block scales": inputs.mxfp8_path is not None,
             "head dimensions": not self.supports_head_dims(inputs.head_dim, inputs.head_dim_v),
             "GQA ratio": inputs.qhead_per_kvhead > self.max_qhead_per_kvhead,

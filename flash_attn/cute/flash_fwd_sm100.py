@@ -236,6 +236,7 @@ class FlashAttentionForwardSm100:
         qk_blockscaled: bool = False,
         pv_blockscaled: bool = False,
         pv_normalizer: str = "rounded_p",
+        out_is_fp32: bool = False,
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
         self.pv_blockscaled = pv_blockscaled
@@ -344,16 +345,17 @@ class FlashAttentionForwardSm100:
         self.is_split_kv = config.num_splits > 1
         self.pack_gqa = config.pack_gqa
         # Half-width fp32 sO preserves two KV stages; unchanged column bounds require exact hd256.
-        self.chunked_split_epi = self.is_split_kv and head_dim_v == 256
+        o_is_fp32 = self.is_split_kv or out_is_fp32
+        self.chunked_split_epi = o_is_fp32 and head_dim_v == 256
         self.epi_head_dim_v = 128 if self.chunked_split_epi else self.head_dim_v_padded
-        assert not (config.use_tma_o and self.chunked_split_epi), "hd256 SplitKV uses a chunked epilogue"
+        assert not (config.use_tma_o and self.chunked_split_epi), "hd256 fp32 output uses a chunked epilogue"
         self.use_tma_O = config.use_tma_o
         self.use_correction_warps_for_epi = not self.use_tma_O
         self.q_subtile_factor = q_subtile_factor
         self.kv_subtile_factor = kv_subtile_factor
         assert (
-            not self.is_split_kv or self.head_dim_v_padded < 192 or self.chunked_split_epi
-        ), "SplitKV is not supported for hdim_v >= 192 except 256"
+            not o_is_fp32 or self.head_dim_v_padded < 192 or self.chunked_split_epi
+        ), "fp32 output is not supported for hdim_v >= 192 except 256"
         self.score_mod = score_mod
         self.mask_mod = mask_mod
         self.score_vec_size: cutlass.Constexpr = getattr(
