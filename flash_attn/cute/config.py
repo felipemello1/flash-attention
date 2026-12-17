@@ -1414,11 +1414,9 @@ def select_sm100_smem_layout(
     budget_kib = sm107_pv_tuning(inputs).smem_budget_kib
     budget = _SM100_KV_STAGE_BUDGET_BYTES if budget_kib is None else budget_kib * 1024
     kv_stage = min((budget - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
-    # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout only when sO is 2 bytes.
-    if (
-        not o_is_fp32
-        and sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs)
-        and q_o + 2 * k + v + 3 * sfkv <= budget
+    # An explicit fp32 sO leaves no room for the third stage of the uneven [K, V, K] layout.
+    if not inputs.out_is_fp32 and sm100_uneven_kv_smem(
+        head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs
     ):
         kv_stage = 3
     return overlap_sO_sQ, kv_stage

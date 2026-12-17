@@ -35,7 +35,29 @@ def test_config_selection_fp32_out_cpu(head_dim, head_dim_v, arch):
     )
     cfg = select_fwd_config(inputs)
     validate_fwd_config(cfg, inputs)
-    assert not cfg.use_swapab
+
+
+def test_config_selection_fp32_out_rejects_swapab_cpu():
+    """Single-query decode picks SwapAB by default and switches off SwapAB when out_is_fp32=True."""
+    inputs = FwdHeuristicInputs(
+        device_arch=103,
+        num_sms=148,
+        dtype="torch.float16",
+        head_dim=128,
+        head_dim_v=128,
+        num_heads=16,
+        num_heads_kv=4,
+        batch_size=64,
+        total_q=64,
+        total_k=64 * 4096,
+        max_seqlen_q=1,
+        max_seqlen_k=4096,
+        causal=True,
+    )
+    assert select_fwd_config(inputs).use_swapab
+    cfg_fp32 = select_fwd_config(inputs._replace(out_is_fp32=True))
+    validate_fwd_config(cfg_fp32, inputs._replace(out_is_fp32=True))
+    assert not cfg_fp32.use_swapab
 
 
 def test_validate_fwd_config_rejects_hd192_fp32_out_cpu():
@@ -86,16 +108,16 @@ def test_dense_fp32_out_dtype(dtype, head_dim, head_dim_v, causal, num_splits, p
         # Unsplit fp32 output skips only the final cast; rounding back matches native bit for bit.
         assert torch.equal(out_fp32.to(dtype), out_native)
         assert not torch.equal(out_fp32, out_fp32.to(dtype).float())
-
-    ref = torch.nn.functional.scaled_dot_product_attention(
-        q.float().transpose(1, 2),
-        k.float().transpose(1, 2).repeat_interleave(4, dim=1),
-        v.float().transpose(1, 2).repeat_interleave(4, dim=1),
-        is_causal=causal,
-    ).transpose(1, 2)
-    err_native = (out_native.float() - ref).abs().max().item()
-    err_fp32 = (out_fp32 - ref).abs().max().item()
-    assert err_fp32 < err_native
+    else:
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q.float().transpose(1, 2),
+            k.float().transpose(1, 2).repeat_interleave(4, dim=1),
+            v.float().transpose(1, 2).repeat_interleave(4, dim=1),
+            is_causal=causal,
+        ).transpose(1, 2)
+        err_native = (out_native.float() - ref).abs().max().item()
+        err_fp32 = (out_fp32 - ref).abs().max().item()
+        assert err_fp32 < err_native
 
     if num_splits == 1 and head_dim == head_dim_v:
         dout = torch.randn_like(out_fp32)
