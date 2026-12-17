@@ -862,14 +862,17 @@ def _flash_attn_fwd(
         head_dim_v_padded = ((head_dim_v + 15) // 16) * 16
         if (
             arch // 10 not in (10, 11)
+            or is_fp8
+            or qk_blockscaled
             or qv is not None
             or head_dim == 512
             or (head_dim_v_padded >= 192 and head_dim_v != 256)
         ):
             raise ValueError(
-                f"out_dtype=torch.float32 is only supported for SM100/SM110 standard attention "
-                f"with head_dim_v < 192 or head_dim_v == 256 "
-                f"(got arch={arch}, has_qv={qv is not None}, head_dim={head_dim}, head_dim_v={head_dim_v})"
+                f"out_dtype=torch.float32 requires SM100/SM110 standard fp16/bf16 attention "
+                f"with padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256 "
+                f"(got arch={arch}, dtype={q_dtype}, qk_blockscaled={qk_blockscaled}, "
+                f"has_qv={qv is not None}, head_dim={head_dim}, head_dim_v={head_dim_v})"
             )
         out_torch_dtype = torch.float32
     else:
@@ -972,7 +975,7 @@ def _flash_attn_fwd(
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
         config=config, pack_gqa=pack_gqa, arch=arch, num_sms=num_sms, dtype=q_dtype,
-        out_dtype=str(out_torch_dtype) if out_torch_dtype == torch.float32 else None,
+        out_is_fp32=out_torch_dtype == torch.float32,
         head_dim=head_dim, head_dim_v=head_dim_v, num_heads=num_head, num_heads_kv=num_head_kv,
         batch_size=batch_size, total_q=total_q, total_k=total_k, seqlen_q=seqlen_q,
         max_seqlen_q=host_max_seqlen_q, max_seqlen_k=host_max_seqlen_k,
@@ -1628,6 +1631,9 @@ def _flash_attn_fwd(
                     if qk_blockscaled
                     else {}
                 )
+                standard_kernel_kwargs = (
+                    {} if use_swapab else {"out_is_fp32": out_torch_dtype == torch.float32}
+                )
                 if use_swapab:
                     from flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
                     fwd_cls = FlashAttentionForwardSm100SwapAB
@@ -1639,7 +1645,7 @@ def _flash_attn_fwd(
                     is_causal=causal,
                     is_local=local,
                     score_mod=score_mod,
-                    **({} if use_swapab else {"out_is_fp32": out_torch_dtype == torch.float32}),
+                    **standard_kernel_kwargs,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
                     paged_kv_non_tma=not use_swapab and page_size not in [None, config.tile_n],
@@ -4165,6 +4171,12 @@ def flash_attn_func(
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
         attention.
+
+    out_dtype: None (default) returns the input dtype (BF16 for FP8 and MXFP8 inputs).
+        torch.float32 returns the fp32 accumulator unrounded: SM100/SM110 standard fp16/bf16
+        attention only, padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256, no qv.
+        The backward still runs in the input dtype. Single-query calls use the standard kernel
+        instead of SwapAB.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
@@ -4344,6 +4356,11 @@ def flash_attn_varlen_func(
     scales: dequantization scales of low-precision Q/K/V; TensorwiseScales for FP8, which is
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
+
+    out_dtype: None (default) returns the input dtype (BF16 for FP8 inputs). torch.float32
+        returns the fp32 accumulator unrounded: SM100/SM110 standard fp16/bf16 attention only,
+        padded head_dim_v < 192 (head_dim_v <= 176) or head_dim_v == 256, no qv. The backward
+        still runs in the input dtype. Single-query calls use the standard kernel instead of SwapAB.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(

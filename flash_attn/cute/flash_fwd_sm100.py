@@ -346,15 +346,15 @@ class FlashAttentionForwardSm100:
         self.pack_gqa = config.pack_gqa
         # Half-width fp32 sO preserves two KV stages; unchanged column bounds require exact hd256.
         o_is_fp32 = self.is_split_kv or out_is_fp32
-        self.chunked_split_epi = o_is_fp32 and head_dim_v == 256
-        self.epi_head_dim_v = 128 if self.chunked_split_epi else self.head_dim_v_padded
-        assert not (config.use_tma_o and self.chunked_split_epi), "hd256 fp32 output uses a chunked epilogue"
+        self.chunked_fp32_epi = o_is_fp32 and head_dim_v == 256
+        self.epi_head_dim_v = 128 if self.chunked_fp32_epi else self.head_dim_v_padded
+        assert not (config.use_tma_o and self.chunked_fp32_epi), "hd256 fp32 output uses a chunked epilogue"
         self.use_tma_O = config.use_tma_o
         self.use_correction_warps_for_epi = not self.use_tma_O
         self.q_subtile_factor = q_subtile_factor
         self.kv_subtile_factor = kv_subtile_factor
         assert (
-            not o_is_fp32 or self.head_dim_v_padded < 192 or self.chunked_split_epi
+            not o_is_fp32 or self.head_dim_v_padded < 192 or self.chunked_fp32_epi
         ), "fp32 output is not supported for hdim_v >= 192 except 256"
         self.score_mod = score_mod
         self.mask_mod = mask_mod
@@ -3948,7 +3948,7 @@ class FlashAttentionForwardSm100:
         :type sO: cute.Tensor
         """
 
-        corr_tile_size = 32 if const_expr(self.chunked_split_epi) else 8 * 32 // self.o_dtype.width
+        corr_tile_size = 32 if const_expr(self.chunked_fp32_epi) else 8 * 32 // self.o_dtype.width
         # Use CTA 0 mapping for smem partitioning since sO is per-CTA sized
         tOsO = thr_mma.get_slice(0).partition_C(sO)
         tOcO = thr_mma.partition_C(cute.make_identity_tensor(self.mma_tiler_pv[:2]))

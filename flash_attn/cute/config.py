@@ -174,8 +174,8 @@ class FwdHeuristicInputs(NamedTuple):
     mxfp8_path: str | None = None
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
-    # Explicit output dtype string (e.g. "torch.float32"); None uses the input-derived default.
-    out_dtype: str | None = None
+    # Explicit fp32 output requested on SM100/SM110 (True sizes sO as 4 bytes and rejects SwapAB).
+    out_is_fp32: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -965,6 +965,11 @@ def hd256_2cta_varlen_ok(inputs: FwdHeuristicInputs) -> bool:
     )
 
 
+def sm100_o_is_fp32(inputs: FwdHeuristicInputs, num_splits: int) -> bool:
+    """Whether the SM100 forward kernel stages and writes fp32 output."""
+    return num_splits > 1 or inputs.out_is_fp32
+
+
 def can_use_tma_o(
     inputs: FwdHeuristicInputs,
     *,
@@ -972,7 +977,7 @@ def can_use_tma_o(
     num_splits: int,
 ) -> bool:
     """Whether the SM100 output layout supports TMA."""
-    o_is_fp32 = num_splits > 1 or inputs.out_dtype == "torch.float32"
+    o_is_fp32 = sm100_o_is_fp32(inputs, num_splits)
     return (
         # hd256 fp32 output uses a chunked half-width epilogue without TMA.
         not (o_is_fp32 and inputs.head_dim_v == 256)
@@ -1298,8 +1303,7 @@ def sm100_fwd_buffer_bytes(
     # diagonal blocks use.
     bf16_v = inputs.mxfp8_path == "qk" or (sm100_native_pv(inputs) and inputs.causal)
     v_element_bytes = 2 if bf16_v else element_bytes
-    is_split_kv = num_splits > 1
-    o_is_fp32 = is_split_kv or inputs.out_dtype == "torch.float32"
+    o_is_fp32 = sm100_o_is_fp32(inputs, num_splits)
     # SplitKV and explicit fp32 output store fp32; FP8 inputs produce bf16 output.
     o_bytes = 4 if o_is_fp32 else 2
     # hd256 fp32 output stages sO in half-width chunks.
@@ -1385,7 +1389,7 @@ def select_sm100_smem_layout(
     head_dim_padded, head_dim_v_padded = inputs.head_dim_padded, inputs.head_dim_v_padded
     # FlashAttentionForwardSm100.is_persistent: static, CLC, or varlen-semaphore dynamic.
     is_persistent = is_static_persistent or use_clc_scheduler or inputs.has_varlen_q_semaphore
-    o_is_fp32 = num_splits > 1 or inputs.out_dtype == "torch.float32"
+    o_is_fp32 = sm100_o_is_fp32(inputs, num_splits)
     if overlap_sO_sQ is None:
         overlap_sO_sQ = (
             (head_dim_padded == 192 and head_dim_v_padded >= 64)
@@ -1410,8 +1414,12 @@ def select_sm100_smem_layout(
     budget_kib = sm107_pv_tuning(inputs).smem_budget_kib
     budget = _SM100_KV_STAGE_BUDGET_BYTES if budget_kib is None else budget_kib * 1024
     kv_stage = min((budget - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
-    # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout.
-    if sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs):
+    # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout only when sO is 2 bytes.
+    if (
+        not o_is_fp32
+        and sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs)
+        and q_o + 2 * k + v + 3 * sfkv <= budget
+    ):
         kv_stage = 3
     return overlap_sO_sQ, kv_stage
 
@@ -1593,7 +1601,7 @@ class SwapABPolicy:
             and not (inputs.has_max_seqlen_q_hint and inputs.max_seqlen_q == 1),
             "single query token per sequence": is_dense_q and inputs.total_q != inputs.batch_size,
             "dtype": inputs.dtype not in ("torch.float16", "torch.bfloat16"),
-            "fp32 output": inputs.out_dtype == "torch.float32",
+            "fp32 output": inputs.out_is_fp32,
             "MXFP8 block scales": inputs.mxfp8_path is not None,
             "head dimensions": not self.supports_head_dims(inputs.head_dim, inputs.head_dim_v),
             "GQA ratio": inputs.qhead_per_kvhead > self.max_qhead_per_kvhead,
@@ -2422,11 +2430,12 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         # See select_ex2_emu: the rounded-P normalizer needs the P that MUFU.EX2 produces.
         raise ValueError('The "rounded_p" PV normalizer requires hardware exp2 (ex2_emu_freq=0)')
 
-    if config.num_splits > 1:
+    if sm100_o_is_fp32(inputs, config.num_splits):
         if inputs.head_dim_v_padded >= 192 and inputs.head_dim_v != 256:
             raise ValueError(
-                "SplitKV does not support padded value head dimensions >= 192 except 256"
+                "fp32 output / SplitKV does not support padded value head dimensions >= 192 except 256"
             )
+    if config.num_splits > 1:
         if inputs.head_dim != inputs.head_dim_v and config.tile_n != 64:
             raise ValueError("Diff-head SplitKV requires tile_n=64")
 
