@@ -4,6 +4,7 @@ Two-pass capable: under FLASH_ATTENTION_FAKE_TENSOR=1 every test issues all of i
 variants and returns before the first data-dependent check.
 """
 
+import math
 import os
 from functools import partial
 
@@ -24,7 +25,7 @@ from decode_test_utils import (
 )
 from flash_attn.cute import interface
 from flash_attn.cute.config import select_fwd_config
-from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func
+from flash_attn.cute.interface import _flash_attn_fwd, flash_attn_func, TensorwiseScales
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
 USE_FAKE_TENSOR = int(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", 0)) == 1
@@ -166,6 +167,135 @@ DENSE_CASES = (
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_dense(dims, dtype, ns):
     check(*decode_inputs(*dims, dtype=dtype), ns=ns)
+
+
+E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
+DTYPE_IDS = {torch.bfloat16: "bf16", torch.float16: "fp16", E4M3: "e4m3", E5M2: "e5m2"}
+# (dims, GQA ratio, ns, dtype): hd256 decode at 6 and 24 heads per KV head (the 32-column tile),
+# and the other head-dim kernels.
+FP8_CASES = [
+    ((256, 256), 6, 1, E4M3),
+    ((256, 256), 6, 3, E4M3),
+    ((256, 256), 24, 3, E4M3),
+    ((128, 128), 8, 3, E4M3),
+    ((64, 64), 3, 1, E4M3),
+    ((256, 256), 6, 3, E5M2),
+    ((128, 128), 8, 1, E5M2),
+]
+
+
+@pytest.mark.parametrize(
+    "dims,ratio,ns,dtype",
+    [
+        pytest.param(d, r, n, t, id=f"hd{d[0]}-gqa{r}-ns{n}-{DTYPE_IDS[t]}")
+        for d, r, n, t in FP8_CASES
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_fp8(dims, ratio, ns, dtype):
+    """FP8 Q/K/V with per-(batch, KV head) descales vs the fp32 oracle on the dequantized inputs.
+
+    The error baseline rounds P to the input dtype as the kernel does: exp(S - max) * 2^8, so
+    P <= 256. For split-KV (ns > 1) the tolerance absorbs per-split vs global max rounding.
+    """
+    q, k, v = decode_inputs(*dims, ratio=ratio, length=1537)
+    batch, num_heads_kv = k.shape[0], k.shape[2]
+    descales = [torch.rand(batch, num_heads_kv, device="cuda") + 0.5 for _ in range(3)]
+    per_head = [descales[0].repeat_interleave(ratio, dim=1)[:, None, :, None]] + [
+        d[:, None, :, None] for d in descales[1:]
+    ]
+    q8, k8, v8 = ((x / d).to(dtype) for x, d in zip((q, k, v), per_head))
+    picked = []
+    orig_select = interface.select_fwd_config
+
+    def _spy(inputs):
+        cfg = orig_select(inputs)
+        picked.append(cfg)
+        return cfg
+
+    interface.select_fwd_config = _spy
+    try:
+        o, lse, *_ = _flash_attn_fwd(
+            q8, k8, v8, num_splits=ns, return_lse=True, scales=TensorwiseScales(*descales)
+        )
+    finally:
+        interface.select_fwd_config = orig_select
+    assert picked and picked[-1].use_swapab, f"Expected SwapAB kernel, got {picked}"
+    if is_fake_mode():
+        return
+    q_ref, k_ref, v_ref = (x.float() * d for x, d in zip((q8, k8, v8), per_head))
+    ref = decode_reference(q_ref, k_ref, v_ref)
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q_ref, k_ref.repeat_interleave(ratio, dim=2)
+    ) / math.sqrt(dims[0])
+    p = torch.exp(scores - scores.amax(-1, keepdim=True))
+    p_fp8 = (p * 256).to(dtype).float() / 256
+    out_pt = torch.einsum(
+        "bhqk,bkhd->bqhd", p_fp8, v_ref.repeat_interleave(ratio, dim=2)
+    ) / p.sum(-1).transpose(1, 2)[..., None]
+    assert_decode_close(o, lse, ref._replace(out_pt=out_pt))
+
+
+@pytest.mark.parametrize("use_scales", [False, True], ids=["no_scales", "tensorwise"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_fp8_paged_varlen(use_scales, monkeypatch):
+    """Paged varlen FP8 decode (hd256, GQA=16, h_kv=2, page=128) runs SwapAB with and without descales."""
+    torch.manual_seed(7)
+    batch, ratio, h_kv, hd, page = 4, 16, 2, 256, 128
+    lengths = [137, 513, 1537, 4096]
+    max_cap = 4096
+    bps = max_cap // page
+    nb = batch * bps
+    # Scale Q by 3.0 so softmax is peaky (output O(0.5)) and sensitive to q/k/v descales.
+    q = (torch.randn(batch, ratio * h_kv, hd, device="cuda", dtype=torch.bfloat16) * 3.0).to(E4M3)
+    k = (torch.randn(nb, page, h_kv, hd, device="cuda", dtype=torch.bfloat16) * 1.0).to(E4M3)
+    v = (torch.randn(nb, page, h_kv, hd, device="cuda", dtype=torch.bfloat16) * 1.0).to(E4M3)
+    cu_q = torch.arange(0, batch + 1, device="cuda", dtype=torch.int32)
+    seq_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    pt = torch.arange(nb, device="cuda", dtype=torch.int32).view(batch, bps)
+    descales = (
+        [torch.rand(batch, h_kv, device="cuda") + 0.5 for _ in range(3)]
+        if use_scales
+        else None
+    )
+    scales = TensorwiseScales(*descales) if descales is not None else None
+    picked = []
+    orig_select = interface.select_fwd_config
+
+    def _spy(inputs):
+        cfg = orig_select(inputs)
+        picked.append(cfg)
+        return cfg
+
+    monkeypatch.setattr(interface, "select_fwd_config", _spy)
+    o, lse, *_ = _flash_attn_fwd(
+        q, k, v, cu_seqlens_q=cu_q, seqused_k=seq_k, max_seqlen_q=1, max_seqlen_k=max_cap,
+        page_table=pt, causal=True, num_splits=0, return_lse=True, scales=scales,
+    )
+    assert picked and picked[-1].use_swapab, f"Expected SwapAB kernel, got {picked}"
+    if is_fake_mode():
+        return
+    # Verify both O and LSE against the exact FP32 oracle and P-rounding baseline per sequence.
+    for b, L in enumerate(lengths):
+        nb_b = (L + page - 1) // page
+        qd = descales[0][b].repeat_interleave(ratio)[:, None] if descales else 1.0
+        kd = descales[1][b][None, :, None] if descales else 1.0
+        vd = descales[2][b][None, :, None] if descales else 1.0
+        kb = k[pt[b, :nb_b]].reshape(-1, h_kv, hd)[:L].float() * kd
+        vb = v[pt[b, :nb_b]].reshape(-1, h_kv, hd)[:L].float() * vd
+        qb = q[b].float() * qd
+        ref = decode_reference(qb[None, None], kb[None], vb[None])
+        scores = torch.einsum(
+            "bqhd,bkhd->bhqk", qb[None, None], kb[None].repeat_interleave(ratio, dim=2)
+        ) / math.sqrt(hd)
+        p = torch.exp(scores - scores.amax(-1, keepdim=True))
+        p_fp8 = (p * 256).to(E4M3).float() / 256
+        out_pt = torch.einsum(
+            "bhqk,bkhd->bqhd", p_fp8, vb[None].repeat_interleave(ratio, dim=2)
+        ) / p.sum(-1).transpose(1, 2)[..., None]
+        # lse from varlen _flash_attn_fwd has shape (num_heads_q, total_q)
+        lse_b = lse[:, b : b + 1][None]
+        assert_decode_close(o[b : b + 1, None], lse_b, ref._replace(out_pt=out_pt))
 
 
 @pytest.mark.parametrize(
