@@ -65,7 +65,11 @@ def legacy_sm100_kernel_registers(causal, local, deterministic, use_2cta, cluste
     load = 104 if use_2cta else 96 - 8
     mma = 104 if use_2cta else load
     if serial:
-        reduce, compute, load, mma = 128 + 8, 128 + 8, 128 - 24, 128 - 24
+        # hdim 256 departs from the frozen 136 / 136 split: its dQ reduce needs 152 registers.
+        if head_dim == 256:
+            reduce, compute, load, mma = 152, 128, 104, 104
+        else:
+            reduce, compute, load, mma = 128 + 8, 128 + 8, 128 - 24, 128 - 24
     return Sm100BwdRegisters(reduce, compute, load, mma, 24)
 
 

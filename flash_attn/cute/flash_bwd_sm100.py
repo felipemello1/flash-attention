@@ -283,9 +283,10 @@ class FlashAttentionBackwardSm100:
         # - pipelined (hdim <= 128): own sQt / sdOt / sdS_xchg buffers, the MMA warp software-
         #   pipelines S(t+1) with dK/dP/dQ/dV, and dQ overlaps the tail of S in TMEM, so the
         #   dS pipeline also signals that S has been read.
-        # - serial (hdim 192): Qt and dOt alias Q and dO (one stage), sdS_xchg aliases
-        #   sdQaccum (guarded by dQaccum_empty_mbar; M=128 layout only), the MMAs run
-        #   serially, and dP overlaps the tail of S, so S is released right after it is read.
+        # - serial (hdim 192, 256): Qt and dOt alias Q and dO (one stage), sdS_xchg aliases
+        #   sdQaccum (guarded by dQaccum_empty_mbar; M=128 layout only), and the MMAs run
+        #   serially. With M=128, dP overlaps the tail of S so S is released right after it
+        #   is read. With M=64 (acc_m64), S, dP, and dQ are disjoint in TMEM.
         # hdim 192 and 256 need the serial schedule's SMEM aliasing; hdim <= 128 runs the
         # pipelined one.
         if not self.use_2cta_instrs:
@@ -450,10 +451,21 @@ class FlashAttentionBackwardSm100:
             self.tmem_dK_offset = self.tmem_dV_offset + self.tmem_cols_dV
             self.tmem_S_offset = self.tmem_dK_offset + self.tmem_cols_dK
             self.tmem_P_offset = self.tmem_S_offset  # overlap with S
-            # dP overlaps the tail of S (S is released once read), dQ the tail of dP.
-            self.tmem_dP_offset = self.tmem_alloc_cols - self.tmem_cols_dP
+            # M=128: dP overlaps the tail of S (S is released once read), dQ the tail of dP.
+            # M=64 (acc_m64): S, dP, and dQ are disjoint (hdim 256 uses all 512 TMEM columns).
+            self.tmem_dP_offset = (
+                self.tmem_S_offset + self.tmem_cols_S
+                if self.acc_m64
+                else self.tmem_alloc_cols - self.tmem_cols_dP
+            )
             self.tmem_dS_offset = self.tmem_dP_offset  # overlaps with dP
             self.tmem_dQ_offset = self.tmem_alloc_cols - self.tmem_cols_dQ
+            assert (
+                not self.acc_m64 or self.tmem_dP_offset + self.tmem_cols_dP <= self.tmem_dQ_offset
+            ), (
+                "M=64 layout: dP is issued before S is read and S before dQ is read, "
+                "so S, dP and dQ must not overlap"
+            )
         else:
             self.tmem_S_offset = 0
             self.tmem_dV_offset = self.tmem_S_offset + self.tmem_cols_S
@@ -3382,9 +3394,10 @@ class FlashAttentionBackwardSm100:
                     for _ in cutlass.range(main_loop_iters, unroll=1):
                         # 1) S.T = K @ Q.T
                         pipeline_Q.consumer_wait(consumer_state_Q)
-                        pipeline_dQ.sync_object_empty.wait(
-                            0, producer_phase_acc
-                        )  # dQ tmem overlaps with S
+                        if const_expr(not self.acc_m64):
+                            pipeline_dQ.sync_object_empty.wait(
+                                0, producer_phase_acc
+                            )  # dQ tmem overlaps with S
                         mma_qk_fn(B_idx=consumer_state_Q.index)
                         pipeline_S_P.sync_object_full.arrive(
                             0, pipeline_S_P.producer_mask, cta_group
@@ -3394,17 +3407,18 @@ class FlashAttentionBackwardSm100:
 
                         producer_phase_acc ^= 1
 
-                        # 2) dP.T = V @ dO.T
+                        # 2) dP.T = V @ dO.T (acc_m64: dP does not overlap S; issue right away)
                         pipeline_dO.consumer_wait(consumer_state_dO)
-                        pipeline_S_P.sync_object_empty.wait(
-                            0, producer_phase_acc
-                        )  # dP tmem overlaps with S
+                        if const_expr(not self.acc_m64):
+                            pipeline_S_P.sync_object_empty.wait(
+                                0, producer_phase_acc
+                            )  # dP tmem overlaps with S
                         mma_dov_fn(B_idx=consumer_state_dO.index)
                         pipeline_dP.sync_object_full.arrive(0, pipeline_dP.producer_mask, cta_group)
                         pipeline_dO.consumer_release(consumer_state_dO)
                         consumer_state_dO.advance()
 
-                        # 3) dK = dS.T @ Q
+                        # 3) dK = dS.T @ Q (dP_empty guarantees both S->P and dP->dS finished)
                         pipeline_Q.consumer_wait(consumer_state_Q)
                         pipeline_dP.sync_object_empty.wait(0, producer_phase_acc)  # dP -> dS
                         mma_dsq_fn(B_idx=consumer_state_Q.index, zero_init=not accumulate_dK)
@@ -3423,6 +3437,11 @@ class FlashAttentionBackwardSm100:
                         # 5) dQ = dS @ K
                         pipeline_dS.consumer_wait(consumer_state_dS)
                         cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                        if const_expr(self.acc_m64):
+                            # dQ has its own TMEM columns: wait for the reduce warps to load the
+                            # previous dQ only here, so their adds run during S, dP, dK and dV.
+                            pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
+                            producer_phase_dQ ^= 1
                         mma_dsk_fn()
                         pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
                         pipeline_dS.consumer_release(consumer_state_dS)
@@ -4435,7 +4454,11 @@ class FlashAttentionBackwardSm100:
                     with cute.arch.elect_one():
                         pipeline_S_P.consumer_release(consumer_state_S)
                     consumer_state_S.advance()
-                elif const_expr(self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL):
+                # Serial M=64 sends no S signal: the dP-empty arrival covers the S load
+                # (see the fence right after the dP TMEM load).
+                elif const_expr(
+                    self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL and not self.acc_m64
+                ):
                     # Signal S tmem load completion using pipeline_S_P: dP overlaps S
                     cute.arch.fence_view_async_tmem_load()
                     with cute.arch.elect_one():
@@ -4548,8 +4571,9 @@ class FlashAttentionBackwardSm100:
                         tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
                         tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
                     if const_expr(self.acc_m64):
-                        # P^T goes to SMEM; S stays untouched in TMEM until the dS pipeline
-                        # releases it, so no cross-warp barrier is needed before the store.
+                        # P^T goes to SMEM and S stays in TMEM until the MMA warp next writes its
+                        # columns (pipelined: dQ, after the dS pipeline's S-read signal; serial:
+                        # the next QK, after the dP-empty wait), so no barrier is needed here.
                         tSrP_cvt = cute.make_fragment_like(tSrS_cur, self.q_dtype)
                         utils.cvt_f16(tSrS_cur, tSrP_cvt)
                         cute.autovec_copy(tSrP_cvt, tRS_sP[None, 0, 0, 0])
@@ -4609,9 +4633,12 @@ class FlashAttentionBackwardSm100:
                 for stage in cutlass.range_constexpr(num_stages):
                     tdPrdP_t2r = cute.make_rmem_tensor(tScS_t2r[None, 0, None, None].shape, Float32)
                     cute.copy(thr_copy_t2r, tdPtdP_t2r[None, stage, None, None], tdPrdP_t2r)
+                    # Serial M=64: this fence also covers the S load above. The dP-empty
+                    # arrival below is the MMA warp's only signal that S and dP may be reused.
                     cute.arch.fence_view_async_tmem_load()
-                    if const_expr(not self.split_P_dS):
-                        # dS overwrites dP with the same cross-warp lane sharing as P over S
+                    if const_expr(not self.split_P_dS and not self.acc_m64):
+                        # TMEM dS overwrites dP with the same cross-warp lane sharing as P over S
+                        # (M=64: dS is in SMEM).
                         self.compute_sync_barrier.arrive_and_wait()
                     tdPrdP_cur = tdPrdP_t2r[None, 0, 0]
                     tSrS_cur = tSrS_t2r[None, stage, 0, 0]

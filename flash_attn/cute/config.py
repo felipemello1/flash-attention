@@ -3856,8 +3856,12 @@ def fit_sm90_bwd_tile_to_block_sparsity(
 def select_sm100_bwd_registers(
     inputs: BwdHeuristicInputs, *, use_2cta_instrs: bool
 ) -> Sm100BwdRegisters:
-    # Both 2CTA schedules use the same split.
     if use_2cta_instrs:
+        # hdim 256: at 136 registers dQacc_reduce spills two scalars inside its loop in most
+        # kernels; 152 removes them. Compute at 128 spills a few scalars in some variants
+        # (softcap, local window, causal head loop).
+        if inputs.is_hdim256:
+            return Sm100BwdRegisters(reduce=152, compute=128, load=104, mma=104, empty=24)
         return Sm100BwdRegisters(reduce=136, compute=136, load=104, mma=104, empty=24)
     if (inputs.causal or inputs.local) and not inputs.deterministic:
         return Sm100BwdRegisters(reduce=136, compute=144, load=88, mma=88, empty=24)
