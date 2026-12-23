@@ -1300,16 +1300,17 @@ def produce_block_sparse_q_loads_bwd_sm100_default(
             if m_block_max > 0:
                 m_block = cutlass.min(m_block, m_block_max - 1)
             if const_expr(should_load_Q):
+                # Q before Qt: the MMA warp issues S before dK, so the Q buffer is free first
+                pipeline_Q.producer_acquire(producer_state_Q_LSE)
+                load_Q(m_block, producer_state=producer_state_Q_LSE)
+                pipeline_Q.producer_commit(producer_state_Q_LSE)
+
                 if const_expr(load_Qt is not None):
                     assert pipeline_Qt is not None and producer_state_Qt is not None
                     pipeline_Qt.producer_acquire(producer_state_Qt)
                     load_Qt(prev_m_block, producer_state=producer_state_Qt)
                     pipeline_Qt.producer_commit(producer_state_Qt)
                     producer_state_Qt.advance()
-
-                pipeline_Q.producer_acquire(producer_state_Q_LSE)
-                load_Q(m_block, producer_state=producer_state_Q_LSE)
-                pipeline_Q.producer_commit(producer_state_Q_LSE)
 
                 pipeline_LSE.producer_acquire(producer_state_Q_LSE)
                 with cute.arch.elect_one():

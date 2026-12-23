@@ -309,6 +309,12 @@ class FlashAttentionBackwardSm100:
         self.xchg_aliases_dQaccum = (
             self.has_sdS_xchg and self.cta_schedule == CtaSchedule.TWO_CTA_SERIAL
         )
+        # The compute warps store dS to TMEM (for dK) and to SMEM (for dQ). In the pipelined
+        # schedule the SMEM store waits for the previous dQ MMA, so it goes last and dK starts
+        # without it. In the serial schedule that MMA ends before dP, so sdS is already free.
+        self.defer_sdS_store = (
+            self.has_sdS_xchg and self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED
+        )
         # Storage order of the fp32 accumulate tiles the postprocess reads (bwd_accum_tile).
         self.dQaccum_order, self.dKVaccum_order = self.accum_tile_orders(
             self.use_2cta_instrs, tile_n
@@ -2971,16 +2977,17 @@ class FlashAttentionBackwardSm100:
                         #### Main Loop ####
                         for m_block in cutlass.range(m_block_min + 1, m_block_max, unroll=1):
                             if const_expr(should_load_Q):
+                                # Q (for S), before Qt: the MMA warp issues S before dK, so sQ is
+                                # free first
+                                pipeline_Q.producer_acquire(producer_state_Q_LSE)
+                                load_Q(m_block, producer_state=producer_state_Q_LSE)
+                                pipeline_Q.producer_commit(producer_state_Q_LSE)
+
                                 if const_expr(load_Qt is not None):
                                     pipeline_Qt.producer_acquire(producer_state_Qt)
                                     load_Qt(m_block - 1, producer_state=producer_state_Qt)
                                     pipeline_Qt.producer_commit(producer_state_Qt)
                                     producer_state_Qt.advance()
-
-                                # Q (for S)
-                                pipeline_Q.producer_acquire(producer_state_Q_LSE)
-                                load_Q(m_block, producer_state=producer_state_Q_LSE)
-                                pipeline_Q.producer_commit(producer_state_Q_LSE)
 
                                 # LSE (fold: warp 14 loads it)
                                 if const_expr(not self.fold_LSE_dPsum):
@@ -4606,15 +4613,15 @@ class FlashAttentionBackwardSm100:
                 # consumer_phase_S_P_dP ^= 1
 
                 ##### dS.T = P.T * (dP.T - Psum)
+                # dS stage s overwrites dP columns read in stage s // 2; only stage 0 has a barrier
+                assert num_stages <= 2
+                tdPrdS_stages = []
                 for stage in cutlass.range_constexpr(num_stages):
                     tdPrdP_t2r = cute.make_rmem_tensor(tScS_t2r[None, 0, None, None].shape, Float32)
                     cute.copy(thr_copy_t2r, tdPtdP_t2r[None, stage, None, None], tdPrdP_t2r)
-                    cute.arch.fence_view_async_tmem_load()
-                    if const_expr(not self.split_P_dS):
-                        # dS overwrites dP with the same cross-warp lane sharing as P over S
-                        self.compute_sync_barrier.arrive_and_wait()
-                    tdPrdP_cur = tdPrdP_t2r[None, 0, 0]
-                    tSrS_cur = tSrS_t2r[None, stage, 0, 0]
+                    if const_expr(self.split_P_dS):
+                        # head_dim 64: reading dPsum before the fence measured up to 3.6% slower
+                        cute.arch.fence_view_async_tmem_load()
                     if const_expr(not self.fold_LSE_dPsum):
                         tSsdPsum_cur = tSsdPsum[None, stage, 0, 0, consumer_state_dPsum.index]
                         if const_expr(not self.shuffle_dPsum):
@@ -4622,6 +4629,15 @@ class FlashAttentionBackwardSm100:
                             cute.autovec_copy(tSsdPsum_cur, tSrdPsum)
                         else:
                             tSrdPsum = tSsdPsum_cur[lane_idx]
+                    if const_expr(not self.split_P_dS):
+                        # After the dPsum read, so its latency overlaps the dP load's
+                        cute.arch.fence_view_async_tmem_load()
+                        if const_expr(stage == 0):
+                            # dS overwrites dP with the same cross-warp lane sharing as P over S.
+                            # Every dP column it overwrites is loaded in stage 0.
+                            self.compute_sync_barrier.arrive_and_wait()
+                    tdPrdP_cur = tdPrdP_t2r[None, 0, 0]
+                    tSrS_cur = tSrS_t2r[None, stage, 0, 0]
                     for v in cutlass.range_constexpr(cute.size(tdPrdP_t2r, mode=[0]) // 2):
                         if const_expr(not self.fold_LSE_dPsum):
                             if const_expr(not self.shuffle_dPsum):
@@ -4664,7 +4680,7 @@ class FlashAttentionBackwardSm100:
 
                     tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
                     utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
-                    if const_expr(stage == 0):
+                    if const_expr(stage == 0 and not self.defer_sdS_store):
                         pipeline_dS.producer_acquire(producer_state_dS)
                         if const_expr(self.use_2cta_instrs and not self.acc_m64):
                             tdPrdS_xchg = cute.make_fragment_like(tdPrdS_cvt, self.ds_dtype)
@@ -4684,7 +4700,9 @@ class FlashAttentionBackwardSm100:
 
                         # RMEM->SMEM: For 2-CTA, keep exchange stage in registers, write
                         # non-exchange to sdS
-                        if const_expr(self.use_2cta_instrs):
+                        if const_expr(self.defer_sdS_store):
+                            tdPrdS_stages.append(tdPrdS_cvt)  # stored after the loop
+                        elif const_expr(self.use_2cta_instrs):
                             if exchange_stage == stage:
                                 cute.autovec_copy(tdPrdS_cvt, tdPrdS_xchg)
                             else:
@@ -4705,8 +4723,18 @@ class FlashAttentionBackwardSm100:
                         pipeline_dP.consumer_release(consumer_state_S_P_dP)
                 consumer_state_S_P_dP.advance()
 
+                if const_expr(self.defer_sdS_store):
+                    # dK is released and reads dS from TMEM. sdS and sdS_xchg are free once the
+                    # previous dQ MMA has read sdS.
+                    pipeline_dS.producer_acquire(producer_state_dS)
+                    if exchange_stage == 0:
+                        cute.autovec_copy(tdPrdS_stages[0], tRS_sdS_xchg[None, 0])
+                        cute.autovec_copy(tdPrdS_stages[1], tRS_sdS[None, 1])
+                    else:
+                        cute.autovec_copy(tdPrdS_stages[1], tRS_sdS_xchg[None, 0])
+                        cute.autovec_copy(tdPrdS_stages[0], tRS_sdS[None, 0])
                 # After the loop: copy exchange registers to sdS_xchg buffer
-                if const_expr(sdS_xchg is not None):
+                elif const_expr(sdS_xchg is not None):
                     # sdS_xchg aliases sdQaccum: wait until the dQ reduce has read it
                     if const_expr(dQaccum_empty_mbar_ptr is not None):
                         cute.arch.mbarrier_wait(
